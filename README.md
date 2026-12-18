@@ -32,7 +32,7 @@ Ini bukan downscale layar: resolusi framebuffer dan rendering 3D tetap penuh, ya
 ## Install
 
 1. Magisk → Pengaturan → pastikan **Zygisk = ON** → reboot.
-2. Magisk → Modul → Install from storage → pilih `PixelDown-v1.0.0.zip`.
+2. Magisk → Modul → Install from storage → pilih `PixelDown-v1.0.1.zip`.
 3. Reboot.
 4. Buka **Magisk → Modul → Pixel Downgrader → WebUI** (atau via WebUIX/KernelSU jika tombol WebUI tidak muncul).
 
