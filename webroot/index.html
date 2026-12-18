@@ -87,7 +87,7 @@ button{flex:1;padding:12px;border:0;border-radius:10px;font-size:14px;font-weigh
 <div class="warn">&#9888; Modul menyuntik proses game. Ada risiko terdeteksi anti-cheat (ACE) dan banned. Uji dengan akun cadangan.</div>
 <div class="note">Level 1 = ringan, level 5 = paling burik. Mode Texture menurunkan ukuran tekstur saat upload; kalau ada glitch/crash, kembali ke Filter. Perubahan berlaku setelah game di-restart.</div>
 <div id="manual">
-  <b style="font-size:13px">API WebUI tidak tersedia di aplikasi ini</b>
+  <b style="font-size:13px">Cara manual</b><span id="manualmsg" class="note"></span>
   <p class="note">Salin config di bawah, lalu terapkan via terminal root (adb shell / Termux):</p>
   <textarea id="cfgtext" spellcheck="false"></textarea>
   <button id="copy">Salin config</button>
@@ -97,87 +97,184 @@ button{flex:1;padding:12px;border:0;border-radius:10px;font-size:14px;font-weigh
 <script>
 const CFG_PATH = "/data/adb/modules/pixel_down/config.prop";
 const PKGS = ["com.tencent.igfit","com.dts.freefireth"];
-let raw = "";
 const $ = id => document.getElementById(id);
+let raw = "";
 
-function hasExec(){ return typeof window.ksu === "object" && window.ksu && typeof window.ksu.exec === "function"; }
+// ---- deteksi environment WebUI (KernelSU / APatch / Magisk / WebUIX) ----
+function envName(){
+  if (window.ksu && typeof window.ksu.exec === "function") return "ksu";
+  if (window.magisk && typeof window.magisk.exec === "function") return "magisk";
+  return null;
+}
+function apiObj(){
+  const e = envName();
+  return e === "ksu" ? window.ksu : e === "magisk" ? window.magisk : null;
+}
 
-function runCmd(cmd){
+// ---- normalisasi hasil callback: bentuk balikan beda-beda antar app ----
+function normalize(args){
+  let errno = null, stdout = "", stderr = "", raws = [];
+  for (const a of args){
+    if (a == null) continue;
+    let obj = a;
+    if (typeof a === "string"){
+      raws.push(a);
+      try { obj = JSON.parse(a); }
+      catch(e){
+        // bentuk posisi: string pertama = stdout, berikutnya = stderr
+        if (!stdout) stdout += a; else stderr += a;
+        continue;
+      }
+    }
+    if (typeof obj === "object"){
+      if ("errno" in obj && obj.errno != null) errno = obj.errno;
+      else if ("code" in obj && obj.code != null) errno = obj.code;
+      if (obj.stdout != null) stdout += String(obj.stdout);
+      else if (obj.output != null) stdout += String(obj.output);
+      if (obj.stderr != null) stderr += String(obj.stderr);
+      else if (obj.err != null) stderr += String(obj.err);
+      else if (obj.error != null) stderr += String(obj.error);
+    } else if (typeof obj === "number"){
+      errno = obj;
+    }
+  }
+  if (errno === null) errno = 1;
+  if (!stderr) stderr = raws.join(" ").trim();
+  if (!stderr) stderr = "tidak ada detail dari API";
+  return { errno: errno, stdout: stdout, stderr: stderr };
+}
+
+// ---- jalankan 1 perintah via API WebUI; useSu = bungkus dengan su -c ----
+function runCmd(cmd, useSu){
   return new Promise(resolve => {
-    if(!hasExec()){ resolve({errno:1,stdout:"",stderr:"no-api"}); return; }
+    const api = apiObj();
+    if (!api){
+      resolve({errno:1, stdout:"", stderr:"API WebUI exec tidak ditemukan (window.ksu/magisk)"});
+      return;
+    }
     let done = false;
-    const cb = "pd_cb_" + Date.now();
-    window[cb] = json => { done = true; resolve(typeof json === "string" ? JSON.parse(json) : json); };
-    try { window.ksu.exec(cmd, "{}", cb); } catch(e){ resolve({errno:1,stdout:"",stderr:String(e)}); }
-    setTimeout(()=>{ if(!done) resolve({errno:1,stdout:"",stderr:"timeout"}); }, 8000);
+    const cb = "pd_cb_" + Date.now() + Math.floor(Math.random()*1000);
+    const finalCmd = useSu ? 'su -c "' + cmd.replace(/"/g, '\\"') + '"' : cmd;
+    window[cb] = function(){
+      done = true;
+      resolve(normalize(Array.prototype.slice.call(arguments)));
+    };
+    try {
+      api.exec(finalCmd, "{}", cb);
+    } catch(e){
+      done = true;
+      resolve({errno:1, stdout:"", stderr:"exec error: " + e});
+    }
+    setTimeout(() => {
+      if (!done) resolve({errno:1, stdout:"", stderr:"callback tidak merespon dalam 8 detik (API mungkin tidak kompatibel)"});
+      try { delete window[cb]; } catch(e){}
+    }, 8000);
   });
+}
+
+// ---- coba langsung, kalau gagal coba lewat su -c (kalau exec bukan root) ----
+async function runTry(cmd){
+  const direct = await runCmd(cmd, false);
+  if (direct.errno === 0) return direct;
+  const viaSu = await runCmd(cmd, true);
+  if (viaSu.errno === 0) return viaSu;
+  const detail = (direct.stderr || "tanpa detail") + " | via su: " + (viaSu.stderr || "tanpa detail");
+  return { errno: viaSu.errno, stdout: viaSu.stdout, stderr: detail };
 }
 
 function buildConfig(){
   const lines = ["enabled=" + ($("enabled").checked ? 1 : 0)];
-  for(const p of PKGS){
-    lines.push(p + "=" + ($("chip_"+p).checked ? 1 : 0));
-    lines.push(p + ".mode=" + $("chip_"+p+"_mode").value);
-    lines.push(p + ".level=" + $("chip_"+p+"_level").value);
+  for (const p of PKGS){
+    lines.push(p + "=" + (chip(p).checked ? 1 : 0));
+    lines.push(p + ".mode=" + chip(p,"_mode").value);
+    lines.push(p + ".level=" + chip(p,"_level").value);
   }
   return lines;
 }
 
-// alias id pendek
 function chip(p, suffix){ return $("chip_"+p+(suffix||"")); }
 
 function bindUI(){
-  $("enabled").onchange = refreshSave;
-  for(const p of PKGS){
-    chip(p).onchange = refreshSave;
-    chip(p,"_level").oninput = e => { $("chip_"+p+"_levelv").textContent = e.target.value; refreshSave(); };
-    chip(p,"_mode").onchange = refreshSave;
+  $("enabled").onchange = () => {};
+  for (const p of PKGS){
+    chip(p).onchange = () => {};
+    chip(p,"_level").oninput = e => { $("chip_"+p+"_levelv").textContent = e.target.value; };
+    chip(p,"_mode").onchange = () => {};
   }
   $("save").onclick = save;
   $("reload").onclick = load;
   $("copy").onclick = () => { $("cfgtext").select(); document.execCommand("copy"); };
 }
 
-function refreshSave(){ /* placeholder, tombol selalu aktif */ }
+function saveCmdText(lines){
+  return "printf '%s\\n' " + lines.map(l => "'" + l + "'").join(" ") +
+         " > " + CFG_PATH + " && chmod 644 " + CFG_PATH;
+}
+
+function showManual(msg){
+  $("manual").style.display = "block";
+  $("manualmsg").textContent = msg || "";
+}
 
 async function load(){
   const st = $("status");
-  if(!hasExec()){
-    st.textContent = "API exec tidak tersedia: tampilkan manual."; st.className = "err";
-    $("manual").style.display = "block";
+  const env = envName();
+  if (!env){
+    st.textContent = "Aplikasi ini tidak expose API exec WebUI (window.ksu / window.magisk). Pakai cara manual di bawah.";
+    st.className = "err";
+    showManual("");
     return;
   }
-  st.textContent = "Membaca config...";
-  const r = await runCmd("cat " + CFG_PATH);
-  if(r.errno !== 0){ st.textContent = "Gagal baca config: " + r.stderr; st.className = "err"; return; }
+  st.textContent = "Membaca config via " + env + "...";
+  const r = await runTry("cat " + CFG_PATH);
+  if (r.errno !== 0){
+    st.textContent = "Gagal baca config: " + (r.stderr || JSON.stringify(r));
+    st.className = "err";
+    showManual("Baca gagal, tapi kamu tetap bisa coba tombol Simpan; kalau gagal juga, pakai langkah manual di bawah.");
+    return;
+  }
   raw = r.stdout || "";
   const map = {};
-  raw.split("\n").forEach(l => { const i = l.indexOf("="); if(i>0) map[l.slice(0,i)] = l.slice(i+1).trim(); });
+  raw.split("\n").forEach(l => { const i = l.indexOf("="); if (i > 0) map[l.slice(0,i)] = l.slice(i+1).trim(); });
   $("enabled").checked = map["enabled"] === "1";
-  for(const p of PKGS){
+  for (const p of PKGS){
     chip(p).checked = map[p] === "1";
     chip(p,"_mode").value = map[p+".mode"] === "texture" ? "texture" : "filter";
-    chip(p,"_level").value = Math.min(5, Math.max(1, parseInt(map[p+".level"]||"2",10)));
+    chip(p,"_level").value = Math.min(5, Math.max(1, parseInt(map[p+".level"] || "2", 10)));
     $("chip_"+p+"_levelv").textContent = chip(p,"_level").value;
   }
-  st.textContent = "Config dimuat. Perubahan berlaku setelah game di-restart.";
+  st.textContent = "Config dimuat (via " + env + "). Perubahan berlaku setelah game di-restart.";
   st.className = "ok";
 }
 
 async function save(){
   const st = $("status");
   const lines = buildConfig();
-  const cmd = "printf '%s\\n' " + lines.map(l => "'" + l + "'").join(" ") + " > " + CFG_PATH + " && chmod 644 " + CFG_PATH;
-  if(!hasExec()){
-    $("manual").style.display = "block";
-    $("cfgtext").value = lines.join("\n");
+  $("cfgtext").value = lines.join("\n");
+  const env = envName();
+  if (!env){
+    st.textContent = "Tidak ada API exec: pakai cara manual di bawah.";
+    st.className = "err";
+    showManual("");
     return;
   }
-  st.textContent = "Menyimpan...";
-  const r = await runCmd(cmd);
-  if(r.errno !== 0){ st.textContent = "Gagal simpan: " + r.stderr; st.className = "err"; return; }
-  $("cfgtext").value = lines.join("\n");
-  st.textContent = "Tersimpan. Restart game untuk menerapkan.";
+  st.textContent = "Menyimpan via " + env + "...";
+  const r = await runTry(saveCmdText(lines));
+  if (r.errno !== 0){
+    st.textContent = "Gagal simpan: " + (r.stderr || JSON.stringify(r));
+    st.className = "err";
+    showManual("Simpan via WebUI gagal. Jalankan perintah manual di bawah lewat terminal root (adb shell / Termux).");
+    return;
+  }
+  // verifikasi tulisan
+  const cek = await runTry("cat " + CFG_PATH);
+  if (cek.errno !== 0 || !(cek.stdout || "").includes(lines[1])){
+    st.textContent = "Tersimpan, tapi verifikasi baca gagal: " + (cek.stderr || "?");
+    st.className = "err";
+    return;
+  }
+  $("manual").style.display = "none";
+  st.textContent = "Tersimpan & terverifikasi. Restart game untuk menerapkan.";
   st.className = "ok";
 }
 
@@ -188,6 +285,6 @@ setInterval(() => {
 
 bindUI();
 load();
-</script>
+</script></script>
 </body>
 </html>
